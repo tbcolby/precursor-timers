@@ -50,7 +50,7 @@ fn pomodoro_alert_fires_from_background() {
     t.on_key(Key::Enter, 0);
     assert_eq!(t.pump_interval(true), Some(1000));
     t.on_key(F4, 0);
-    assert_eq!(t.on_key(F4, 0), true, "leave the app from home");
+    assert!(t.on_key(F4, 0), "leave the app from home");
     assert_eq!(t.pump_interval(false), Some(1000), "armed: keep ticking in the background");
     assert!(t.tick(24 * MIN).is_empty());
     let alerts = t.tick(25 * MIN);
@@ -297,14 +297,90 @@ fn every_screen_has_a_back_key() {
 }
 
 #[test]
-fn home_rows_show_running_timers() {
+fn home_cards_show_running_timers() {
     let mut t = app();
     open(&mut t, 0);
     t.on_key(Key::Enter, 0);
     t.on_key(F4, 0);
-    let rows = t.home_rows(MIN);
-    assert_eq!(rows[0], "Pomodoro  Work 24:00");
-    assert_eq!(rows[2], "Countdowns  (0)");
+    let cards = t.home_cards(MIN);
+    assert_eq!((cards[0].time.as_str(), cards[0].state), ("24:00", "running"));
+    assert_eq!(cards[0].detail, "Work, session 1 of 4");
+    assert_eq!(cards[2].time, "--:--");
+}
+
+#[test]
+fn space_starts_and_pauses_from_home() {
+    let mut t = Timers::new(Saved::first_run());
+    t.on_key(Key::Char(' '), 0);
+    t.on_key(Key::Down, 0);
+    t.on_key(Key::Char(' '), 0);
+    t.on_key(Key::Down, 0);
+    t.on_key(Key::Char(' '), 0);
+    let c = t.home_cards(61_000);
+    assert_eq!([c[0].time.as_str(), c[1].time.as_str(), c[2].time.as_str()], ["23:59", "01:01", "04:59"]);
+    assert_eq!(c[2].detail, "Soft egg");
+    t.on_key(Key::Char(' '), 61_000);
+    assert_eq!(t.home_cards(500_000)[2].state, "paused");
+    assert_eq!(t.home_cards(500_000)[2].time, "04:59");
+    assert_eq!(t.screen(), ScreenId::Home);
+}
+
+#[test]
+fn typed_minutes_start_a_quick_countdown() {
+    let mut t = Timers::new(Saved::first_run());
+    typ(&mut t, "12");
+    assert!(t.quick_line().starts_with("12_"));
+    t.on_key(Key::Enter, 0);
+    assert_eq!(t.home_cards(0)[2].time, "12:00");
+    assert_eq!(t.countdowns.active_index(), None, "not one of the saved ones");
+    assert!(!t.take_dirty(), "and not saved");
+    // A second one asks first, and can be refused.
+    typ(&mut t, "3");
+    t.on_key(Key::Enter, MIN);
+    assert!(t.confirm_text().unwrap().contains("12 min"));
+    t.on_key(Key::Char('n'), MIN);
+    assert_eq!(t.home_cards(MIN)[2].time, "11:00");
+    assert_eq!(t.tick(12 * MIN)[0].message, "12 min: time's up.");
+    typ(&mut t, "0");
+    t.on_key(Key::Enter, 0);
+    assert!(t.countdowns.active().is_none() && t.status().contains("1 to 1440"));
+    // Backspace edits the number before it leaves the app.
+    typ(&mut t, "7");
+    assert!(!t.on_key(Key::Backspace, 0));
+    assert!(t.on_key(Key::Backspace, 0));
+}
+
+#[test]
+fn a_key_in_the_last_second_does_not_swallow_the_alert() {
+    // Enter after the time ran out but before the tick paused it at 00:00 for good.
+    let mut t = app();
+    open(&mut t, 0);
+    t.on_key(Key::Enter, 0);
+    t.on_key(Key::Enter, 25 * MIN + 400);
+    assert_eq!(t.tick(25 * MIN + 1000).len(), 1);
+}
+
+#[test]
+fn the_suggested_duration_is_replaced_by_typing() {
+    let mut t = app();
+    open(&mut t, 2);
+    t.on_key(Key::Char('n'), 0);
+    typ(&mut t, "Tea");
+    t.on_key(Key::Enter, 0);
+    typ(&mut t, "3:30");
+    t.on_key(Key::Enter, 0);
+    assert_eq!(t.countdowns.entries()[0].duration_ms, 210_000);
+}
+
+#[test]
+fn a_failed_save_is_tried_again() {
+    let mut t = app();
+    open(&mut t, 2);
+    add_countdown(&mut t, "Tea", "4:00");
+    assert!(t.take_dirty());
+    t.mark_dirty();
+    t.on_key(Key::Up, 0);
+    assert!(t.take_dirty());
 }
 
 #[test]

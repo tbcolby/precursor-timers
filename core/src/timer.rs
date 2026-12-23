@@ -43,10 +43,16 @@ impl TimerCore {
         }
     }
 
-    /// Start when stopped or paused, pause when running.
+    /// Running time since the target was reached (0 before that).
+    pub fn overrun_ms(&self, now_ms: u64) -> u64 { self.target_ms.map_or(0, |t| self.elapsed_ms(now_ms).saturating_sub(t)) }
+
+    /// Start when stopped or paused, pause when running. A timer that has just
+    /// run out is left for the next tick to report: pausing it lost the alert.
     pub fn toggle(&mut self, now_ms: u64) {
         if self.is_running() {
-            self.pause(now_ms);
+            if !self.is_expired(now_ms) {
+                self.pause(now_ms);
+            }
         } else {
             self.start(now_ms);
         }

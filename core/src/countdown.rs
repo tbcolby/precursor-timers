@@ -49,7 +49,15 @@ pub fn clean_name(s: &str) -> Result<String, &'static str> {
 #[derive(Clone, Debug, Default)]
 pub struct Countdowns {
     entries: Vec<CountdownEntry>,
-    active: Option<(usize, TimerCore)>,
+    active: Option<Active>,
+}
+
+/// The countdown in hand: a preset, or a quick one that isn't in the list.
+#[derive(Clone, Debug)]
+struct Active {
+    preset: Option<usize>,
+    name: String,
+    timer: TimerCore,
 }
 
 impl Countdowns {
@@ -74,8 +82,8 @@ impl Countdowns {
         }
         self.entries.remove(i);
         self.active = match self.active.take() {
-            Some((a, _)) if a == i => None,
-            Some((a, t)) if a > i => Some((a - 1, t)),
+            Some(Active { preset: Some(a), .. }) if a == i => None,
+            Some(Active { preset: Some(a), name, timer }) if a > i => Some(Active { preset: Some(a - 1), name, timer }),
             other => other,
         };
     }
@@ -85,17 +93,30 @@ impl Countdowns {
         if let Some(e) = self.entries.get(i) {
             let mut t = TimerCore::new_countdown(e.duration_ms);
             t.start(now);
-            self.active = Some((i, t));
+            self.active = Some(Active { preset: Some(i), name: e.name.clone(), timer: t });
         }
     }
 
-    pub fn active_index(&self) -> Option<usize> { self.active.as_ref().map(|(i, _)| *i) }
+    /// Start a countdown of `minutes` without making a preset of it.
+    pub fn start_quick(&mut self, minutes: u64, now: u64) -> Result<(), &'static str> {
+        let ms = minutes.saturating_mul(60_000);
+        if ms == 0 || ms > MAX_DURATION_MS {
+            return Err("1 to 1440 minutes, please");
+        }
+        let mut timer = TimerCore::new_countdown(ms);
+        timer.start(now);
+        self.active = Some(Active { preset: None, name: format!("{minutes} min"), timer });
+        Ok(())
+    }
 
-    pub fn active(&self) -> Option<&TimerCore> { self.active.as_ref().map(|(_, t)| t) }
+    /// The running preset's place in the list; `None` for a quick countdown.
+    pub fn active_index(&self) -> Option<usize> { self.active.as_ref().and_then(|a| a.preset) }
 
-    pub fn active_mut(&mut self) -> Option<&mut TimerCore> { self.active.as_mut().map(|(_, t)| t) }
+    pub fn active(&self) -> Option<&TimerCore> { self.active.as_ref().map(|a| &a.timer) }
 
-    pub fn active_name(&self) -> Option<&str> { self.active_index().map(|i| self.entries[i].name.as_str()) }
+    pub fn active_mut(&mut self) -> Option<&mut TimerCore> { self.active.as_mut().map(|a| &mut a.timer) }
+
+    pub fn active_name(&self) -> Option<&str> { self.active.as_ref().map(|a| a.name.as_str()) }
 
     pub fn is_running(&self) -> bool { self.active().is_some_and(|t| t.is_running()) }
 

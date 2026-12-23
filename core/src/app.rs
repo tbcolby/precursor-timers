@@ -10,7 +10,7 @@ use crate::countdown::{clean_name, parse_duration, CountdownEntry, Countdowns, M
 use crate::format::{format_duration, format_remaining, format_tenths};
 use crate::pomodoro::{Pomodoro, PomodoroSettings, CYCLES, MINUTES};
 use crate::saved::Saved;
-use crate::timer::Stopwatch;
+use crate::timer::{Stopwatch, TimerCore, TimerState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenId {
@@ -31,6 +31,18 @@ pub struct Alert {
     pub message: String,
     pub vibrate: bool,
     pub notify: bool,
+}
+
+/// One timer on the home screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub title: &'static str,
+    /// "ready", "running", "paused" or empty.
+    pub state: &'static str,
+    pub time: String,
+    pub detail: String,
+    /// 0 to 1, for timers that end.
+    pub progress: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,9 +72,11 @@ impl Menu {
 enum ConfirmKind {
     Delete(usize),
     Replace(usize),
+    /// Replace the running countdown with a quick one of this many minutes.
+    Quick(u64),
 }
 
-pub const HOME_ITEMS: [&str; 3] = ["Pomodoro", "Stopwatch", "Countdowns"];
+const HOME_ITEMS: usize = 3;
 const SETTINGS_ROWS: usize = 6;
 
 pub struct Timers {
@@ -80,6 +94,8 @@ pub struct Timers {
     notify: bool,
     input: String,
     pending_name: String,
+    /// The duration shown is a suggestion nobody has edited yet.
+    fresh: bool,
     menu: Option<Menu>,
     confirm: Option<(ConfirmKind, String)>,
     status: String,
@@ -103,6 +119,7 @@ impl Timers {
             notify: saved.notify,
             input: String::new(),
             pending_name: String::new(),
+            fresh: false,
             menu: None,
             confirm: None,
             status: String::new(),
@@ -138,6 +155,9 @@ impl Timers {
     /// True once after something that must be saved changed.
     pub fn take_dirty(&mut self) -> bool { core::mem::take(&mut self.dirty) }
 
+    /// Saving failed: try again after the next key.
+    pub fn mark_dirty(&mut self) { self.dirty = true; }
+
     // ---------------------------------------------------------------- view
 
     pub fn screen(&self) -> ScreenId { self.screen }
@@ -162,26 +182,56 @@ impl Timers {
 
     pub fn pending_name(&self) -> &str { &self.pending_name }
 
-    /// Home rows with what each timer is doing.
-    pub fn home_rows(&self, now: u64) -> Vec<String> {
-        let p = &self.pomodoro.timer;
-        let pom = match p.state() {
-            crate::timer::TimerState::Running => format!("  {} {}", self.pomodoro.phase().label(), format_remaining(p.remaining_ms(now).unwrap_or(0))),
-            crate::timer::TimerState::Paused => "  paused".into(),
-            _ => String::new(),
+    /// The home screen: one card for each kind of timer.
+    pub fn home_cards(&self, now: u64) -> [Card; 3] {
+        let state = |t: &TimerCore| match t.state() {
+            TimerState::Running => "running",
+            TimerState::Paused => "paused",
+            TimerState::Stopped => "ready",
         };
-        let sw = &self.stopwatch.timer;
-        let stop = match sw.state() {
-            crate::timer::TimerState::Running => format!("  {}", format_duration(sw.elapsed_ms(now))),
-            crate::timer::TimerState::Paused => "  paused".into(),
-            _ => String::new(),
+        let p = &self.pomodoro;
+        let s = p.settings();
+        let pomodoro = Card {
+            title: "Pomodoro",
+            state: state(&p.timer),
+            time: format_remaining(p.timer.remaining_ms(now).unwrap_or(0)),
+            detail: format!("{}, session {} of {}", p.phase().label(), (p.cycle() + 1).min(s.cycles), s.cycles),
+            progress: Some(p.timer.progress(now)),
         };
-        let cd = match (self.countdowns.active_name(), self.countdowns.active()) {
-            (Some(n), Some(t)) if t.is_running() => format!("  {n} {}", format_remaining(t.remaining_ms(now).unwrap_or(0))),
-            (Some(n), Some(_)) => format!("  {n} paused"),
-            _ => format!("  ({})", self.countdowns.entries().len()),
+        let sw = &self.stopwatch;
+        let detail = match (sw.timer.state(), sw.laps().len()) {
+            (TimerState::Stopped, _) => "Counts up, with laps".to_string(),
+            (_, 0) => "No laps yet".to_string(),
+            (_, n) => format!("Lap {}, {}", n + 1, format_duration(sw.split_ms(now))),
         };
-        vec![format!("Pomodoro{pom}"), format!("Stopwatch{stop}"), format!("Countdowns{cd}")]
+        let stopwatch = Card { title: "Stopwatch", state: state(&sw.timer), time: format_duration(sw.total_ms(now)), detail, progress: None };
+        let countdown = match (self.countdowns.active(), self.countdowns.active_name(), self.countdowns.entries().get(self.cd_sel)) {
+            (Some(t), Some(name), _) => Card {
+                title: "Countdown",
+                state: state(t),
+                time: format_remaining(t.remaining_ms(now).unwrap_or(0)),
+                detail: name.to_string(),
+                progress: Some(t.progress(now)),
+            },
+            (_, _, Some(e)) => Card {
+                title: "Countdown",
+                state: "ready",
+                time: format_duration(e.duration_ms),
+                detail: format!("{} (1 of {} saved)", e.name, self.countdowns.entries().len()),
+                progress: Some(0.0),
+            },
+            _ => Card { title: "Countdown", state: "", time: "--:--".into(), detail: "None saved yet".into(), progress: Some(0.0) },
+        };
+        [pomodoro, stopwatch, countdown]
+    }
+
+    /// The line under the cards: the minutes being typed, or an invitation.
+    pub fn quick_line(&self) -> String {
+        if self.input.is_empty() {
+            "Type a number of minutes for a quick countdown.".into()
+        } else {
+            format!("{}_ minutes. Enter starts it.", self.input)
+        }
     }
 
     pub fn countdown_rows(&self, now: u64) -> Vec<String> {
@@ -280,7 +330,7 @@ impl Timers {
             return false;
         }
         match self.screen {
-            ScreenId::Home => return self.home_key(key),
+            ScreenId::Home => return self.home_key(key, now),
             ScreenId::Pomodoro => self.pomodoro_key(key, now),
             ScreenId::Stopwatch => self.stopwatch_key(key, now),
             ScreenId::Countdowns => self.countdowns_key(key, now),
@@ -309,10 +359,44 @@ impl Timers {
         self.screen = ScreenId::Settings;
     }
 
-    fn home_key(&mut self, key: Key) -> bool {
+    fn home_key(&mut self, key: Key, now: u64) -> bool {
+        match key {
+            Key::Char(c) if c.is_ascii_digit() => {
+                if self.input.len() < 4 {
+                    self.input.push(c);
+                }
+                return false;
+            }
+            Key::Backspace if !self.input.is_empty() => {
+                self.input.pop();
+                return false;
+            }
+            Key::Enter if !self.input.is_empty() => {
+                let minutes = self.input.parse().unwrap_or(0);
+                self.input.clear();
+                self.quick_countdown(minutes, now);
+                return false;
+            }
+            _ => self.input.clear(),
+        }
         match key {
             Key::Up => self.home_sel = self.home_sel.saturating_sub(1),
-            Key::Down => self.home_sel = (self.home_sel + 1).min(HOME_ITEMS.len() - 1),
+            Key::Down => self.home_sel = (self.home_sel + 1).min(HOME_ITEMS - 1),
+            // Start or pause without leaving the home screen.
+            Key::Char(' ') | Key::F(2) => match self.home_sel {
+                0 => self.pomodoro.timer.toggle(now),
+                1 => self.stopwatch.timer.toggle(now),
+                _ => {
+                    if let Some(t) = self.countdowns.active_mut() {
+                        t.toggle(now);
+                    } else if self.countdowns.entries().is_empty() {
+                        self.status = "No countdowns saved. Type minutes, or Enter then n".into();
+                    } else {
+                        self.countdowns.start(self.cd_sel, now);
+                    }
+                }
+            },
+            Key::Enter if self.home_sel == 2 && self.countdowns.active().is_some() => self.screen = ScreenId::CountdownRun,
             Key::Enter => {
                 self.screen = [ScreenId::Pomodoro, ScreenId::Stopwatch, ScreenId::Countdowns][self.home_sel];
                 self.lap_scroll = 0;
@@ -325,9 +409,18 @@ impl Timers {
         false
     }
 
+    fn quick_countdown(&mut self, minutes: u64, now: u64) {
+        if let Some(name) = self.countdowns.active_name() {
+            self.confirm = Some((ConfirmKind::Quick(minutes), format!("Stop \"{name}\" and start {minutes} min?")));
+        } else if let Err(e) = self.countdowns.start_quick(minutes, now) {
+            self.status = e.into();
+        }
+        self.home_sel = 2;
+    }
+
     fn pomodoro_key(&mut self, key: Key, now: u64) {
         match key {
-            Key::Enter | Key::F(2) => self.pomodoro.timer.toggle(now),
+            Key::Enter | Key::Char(' ') | Key::F(2) => self.pomodoro.timer.toggle(now),
             Key::Char('r') | Key::F(3) => self.pomodoro.reset(),
             Key::Char('s') => self.open_settings(),
             Key::F(1) => self.open_menu(vec![
@@ -342,7 +435,7 @@ impl Timers {
 
     fn stopwatch_key(&mut self, key: Key, now: u64) {
         match key {
-            Key::Enter | Key::F(2) => self.stopwatch.timer.toggle(now),
+            Key::Enter | Key::Char(' ') | Key::F(2) => self.stopwatch.timer.toggle(now),
             Key::Char('l') => {
                 if self.stopwatch.lap(now) {
                     self.lap_scroll = 0;
@@ -392,10 +485,9 @@ impl Timers {
     }
 
     fn open_countdown(&mut self, i: usize, now: u64) {
-        match self.countdowns.active_index() {
-            Some(a) if a == i => self.screen = ScreenId::CountdownRun,
-            Some(_) => {
-                let name = self.countdowns.active_name().unwrap_or("").to_string();
+        match self.countdowns.active_name() {
+            Some(_) if self.countdowns.active_index() == Some(i) => self.screen = ScreenId::CountdownRun,
+            Some(name) => {
                 self.confirm = Some((ConfirmKind::Replace(i), format!("Stop \"{name}\" and start this one?")));
             }
             None => {
@@ -417,7 +509,7 @@ impl Timers {
 
     fn run_key(&mut self, key: Key, now: u64) {
         match key {
-            Key::Enter | Key::F(2) => {
+            Key::Enter | Key::Char(' ') | Key::F(2) => {
                 if let Some(t) = self.countdowns.active_mut() {
                     t.toggle(now); // a reset (Stopped) countdown starts too
                 }
@@ -444,6 +536,7 @@ impl Timers {
                 Ok(name) => {
                     self.pending_name = name;
                     self.input = "05:00".into();
+                    self.fresh = true;
                     self.screen = ScreenId::NewDuration;
                 }
                 Err(e) => self.status = e.into(),
@@ -458,6 +551,8 @@ impl Timers {
     }
 
     fn duration_key(&mut self, key: Key) {
+        // The suggested 05:00 gives way to the first digit typed.
+        let fresh = core::mem::take(&mut self.fresh);
         match key {
             Key::Enter => match parse_duration(&self.input) {
                 Ok(ms) => {
@@ -477,7 +572,12 @@ impl Timers {
                 self.input.pop();
             }
             Key::F(4) => self.screen = ScreenId::Countdowns,
-            Key::Char(c) if (c.is_ascii_digit() || c == ':') && self.input.len() < 10 => self.input.push(c),
+            Key::Char(c) if (c.is_ascii_digit() || c == ':') && (fresh || self.input.len() < 10) => {
+                if fresh {
+                    self.input.clear();
+                }
+                self.input.push(c);
+            }
             Key::Char(_) => self.status = "Digits and : only".into(),
             _ => {}
         }
@@ -609,6 +709,11 @@ impl Timers {
                 self.countdowns.start(i, now);
                 self.screen = ScreenId::CountdownRun;
             }
+            ConfirmKind::Quick(minutes) => {
+                if let Err(e) = self.countdowns.start_quick(minutes, now) {
+                    self.status = e.into();
+                }
+            }
         }
     }
 }
@@ -619,16 +724,16 @@ fn typable(c: char) -> bool { !c.is_control() && !('\u{2190}'..='\u{2193}').cont
 fn help(screen: ScreenId) -> &'static str {
     match screen {
         ScreenId::Pomodoro => {
-            "POMODORO\n\nEnter / F2  Start or pause\nr / F3  Restart this phase\ns  Settings\nF1  Menu\nF4 / Backspace  Back\n\nThe next phase starts by itself.\nIt keeps running when you leave."
+            "POMODORO\n\nEnter / Space  Start or pause\nr / F3  Restart this phase\ns  Settings\nF1  Menu\nF4 / Backspace  Back\n\nThe next phase starts by itself.\nIt keeps running when you leave."
         }
         ScreenId::Stopwatch => {
-            "STOPWATCH\n\nEnter / F2  Start or pause\nl  Lap\nr / F3  Reset (when paused)\nUp/Down  Scroll laps\nF4 / Backspace  Back"
+            "STOPWATCH\n\nEnter / Space  Start or pause\nl  Lap\nr / F3  Reset (when paused)\nUp/Down  Scroll laps\nF4 / Backspace  Back"
         }
         ScreenId::Countdowns | ScreenId::CountdownRun => {
-            "COUNTDOWNS\n\nEnter  Start / open\nn  New   d  Delete\nOn a running countdown:\nEnter / F2  Pause or resume\nr / F3  Reset   x  Stop\nF4  Back (keeps running)"
+            "COUNTDOWNS\n\nEnter  Start / open\nn  New   d  Delete\nOn a running countdown:\nEnter / Space  Pause or resume\nr / F3  Reset   x  Stop\nF4  Back (keeps running)"
         }
         _ => {
-            "TIMERS\n\nPomodoro, stopwatch and a countdown\nrun at the same time and keep\nrunning when you leave the app.\nAlerts fire in the background.\n\nF1  Menu   s  Settings\nF4 / Backspace  Back / leave"
+            "TIMERS\n\nPomodoro, stopwatch and a countdown\nrun at the same time and keep\nrunning when you leave the app.\nAlerts fire in the background.\n\nSpace  Start or pause\nEnter  Open\n25 Enter  A 25 minute countdown\nF1  Menu   s  Settings\nF4 / Backspace  Back / leave"
         }
     }
 }

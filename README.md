@@ -6,12 +6,13 @@ Status: builds at the toolkit's xous-core anchor, clippy-clean, host tests pass 
 
 ## Features
 
-- **Pomodoro**: work, short break, long break after N work sessions. The next phase starts by itself with an alert. Progress bar, session count. Work, short and long break are 1 to 180 minutes; sessions before a long break are 1 to 12.
+- **Pomodoro**: work, short break, long break after N work sessions. The next phase starts by itself with an alert, timed from when the last one ran out (from now, if the device slept through it). Progress bar, session count. Work, short and long break are 1 to 180 minutes; sessions before a long break are 1 to 12.
 - **Stopwatch**: total time in tenths, current split, up to 99 laps (newest first, scrollable). A lap records a split; the total keeps running.
 - **Countdowns**: up to 20 named presets (name up to 20 characters, duration 1 s to 24 h as `SS`, `MM:SS` or `H:MM:SS`). One runs at a time; starting another asks first. Pause, resume, reset. Leaving the countdown screen keeps it running.
 - **Background alerts**: while a Pomodoro or countdown is running, the app keeps a 1 s tick even when it isn't in front (drawing is skipped), so the alert fires on time. With nothing armed, the tick stops. The stopwatch alone doesn't tick in the background; its time is computed from timestamps when you come back.
 - **Suspend-safe time**: timers are measured from ticktimer `elapsed_ms` timestamps, never by counting ticks. The ticktimer pauses during suspend, so the app also watches the local wall clock (re-synced from the RTC on resume) and adds any gap it finds. If the time zone / clock isn't set, only the ticktimer is used and time spent suspended isn't counted.
-- **Home screen** shows what each timer is doing.
+- **Home screen** shows all three timers live. Space starts or pauses the marked one, and typing a number then Enter starts a countdown of that many minutes (not saved as a preset).
+- A new device starts with four presets: Soft egg, Tea, Pasta, Nap.
 - **Settings**: vibrate on alert, notification on alert, Pomodoro lengths and sessions. Settings return to the screen you came from.
 
 ## Keys
@@ -22,17 +23,19 @@ Status: builds at the toolkit's xous-core anchor, clippy-clean, host tests pass 
 |---|---|---|
 | Everywhere | F1 | Menu for the screen (Up/Down, Enter; F1, F4 or Backspace closes) |
 | | F4 / Backspace | Back. On the home screen: leave the app (timers keep running) |
-| Home | ↑ ↓ Enter | Choose and open Pomodoro, Stopwatch or Countdowns |
+| Home | ↑ ↓ Enter | Choose and open Pomodoro, Stopwatch or Countdown |
+| | Space / F2 | Start or pause the marked timer |
+| | digits, Enter | Start a countdown of that many minutes |
 | | `s` | Settings (also on the Pomodoro and Countdowns screens) |
-| Pomodoro | Enter / F2 | Start or pause |
+| Pomodoro | Enter / Space / F2 | Start or pause |
 | | `r` / F3 | Restart the current phase |
-| Stopwatch | Enter / F2 | Start or pause |
+| Stopwatch | Enter / Space / F2 | Start or pause |
 | | `l` | Lap |
 | | `r` / F3 | Reset (when paused) |
 | | ↑ ↓ | Scroll laps |
 | Countdowns | Enter | Start the selected countdown, or open it if it's the running one |
 | | `n` / `d` | New / delete (asks) |
-| Running countdown | Enter / F2 | Start, pause or resume |
+| Running countdown | Enter / Space / F2 | Start, pause or resume |
 | | `r` / F3 | Reset to the full duration (Enter starts it again) |
 | | `x` | Stop and clear |
 | New countdown | type, Enter | Name, then duration. Invalid input is explained, not dropped. F4 cancels |

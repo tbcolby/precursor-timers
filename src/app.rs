@@ -55,8 +55,11 @@ fn load(store: &Store) -> (Saved, Option<&'static str>) {
             let get = |k: &str| store.read_bytes(k).ok().flatten();
             let (p, a, c) = (get(LEGACY_POMODORO), get(LEGACY_ALERTS), get(LEGACY_COUNTDOWNS));
             let migrate = p.is_some() || a.is_some() || c.is_some();
+            if !migrate {
+                return (Saved::first_run(), None);
+            }
             let saved = Saved::from_legacy(p.as_deref(), a.as_deref(), c.as_deref());
-            if migrate && store.write_bytes(KEY, &saved.encode()).is_ok() {
+            if store.write_bytes(KEY, &saved.encode()).is_ok() {
                 for k in [LEGACY_POMODORO, LEGACY_ALERTS, LEGACY_COUNTDOWNS] {
                     store.delete(k).ok();
                 }
@@ -129,7 +132,8 @@ impl App {
         }
         if let Err(e) = self.store.write_bytes(KEY, &self.timers.saved().encode()) {
             log::warn!("timers: save failed: {:?}", e.kind());
-            self.timers.set_status("Not saved: storage error");
+            self.timers.mark_dirty();
+            self.timers.set_status("Not saved: storage is full or failing. Will try again.");
         }
     }
 

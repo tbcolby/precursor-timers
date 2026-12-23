@@ -45,6 +45,12 @@ impl LoadError {
 }
 
 impl Saved {
+    /// What a device that has never run the app starts with.
+    pub fn first_run() -> Self {
+        let c = |name: &str, min: u64| CountdownEntry { name: name.into(), duration_ms: min * 60_000 };
+        Self { countdowns: vec![c("Soft egg", 6), c("Tea", 4), c("Pasta", 10), c("Nap", 20)], ..Self::default() }
+    }
+
     /// Clamp values a hand-edited or old record might carry.
     pub fn validated(mut self) -> Self {
         self.version = VERSION;

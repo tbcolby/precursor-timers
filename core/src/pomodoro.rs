@@ -6,6 +6,8 @@ use crate::timer::TimerCore;
 
 /// Allowed minutes for each phase.
 pub const MINUTES: core::ops::RangeInclusive<u32> = 1..=180;
+/// A tick this late is an ordinary tick, not a device waking up.
+const LATE_TICK_MS: u64 = 5_000;
 /// Allowed work sessions before a long break.
 pub const CYCLES: core::ops::RangeInclusive<u32> = 1..=12;
 
@@ -89,9 +91,13 @@ impl Pomodoro {
         })
     }
 
-    /// The phase ended: move to the next one and start it at `now`.
+    /// The phase ended: move to the next one. It starts when the last one ran
+    /// out, not when the tick noticed, so a day of sessions doesn't drift. If
+    /// that was long ago (the device slept), it starts `now`.
     /// Returns the alert text.
     pub fn advance(&mut self, now: u64) -> String {
+        let late = self.timer.overrun_ms(now);
+        let start = if late <= LATE_TICK_MS { now - late } else { now };
         let (next, msg) = match self.phase {
             Phase::Work => {
                 self.cycle += 1;
@@ -110,7 +116,7 @@ impl Pomodoro {
         };
         self.phase = next;
         self.timer = TimerCore::new_countdown(self.phase_ms(next));
-        self.timer.start(now);
+        self.timer.start(start);
         format!("{msg} ({} min).", self.phase_ms(next) / 60_000)
     }
 
@@ -148,6 +154,21 @@ mod tests {
         assert_eq!(p.cycle(), 2);
         p.advance(7 * MIN);
         assert_eq!((p.phase(), p.cycle(), p.completed()), (Phase::Work, 0, 2));
+    }
+
+    #[test]
+    fn late_ticks_do_not_add_up() {
+        let mut p = Pomodoro::new(PomodoroSettings { work_min: 1, short_min: 1, long_min: 1, cycles: 4 });
+        p.timer.start(0);
+        for i in 1..=20 {
+            p.advance(i * MIN + 900); // every tick 0.9 s late
+        }
+        assert_eq!(p.timer.remaining_ms(20 * MIN + 900), Some(MIN - 900));
+        // Two hours asleep: the break starts when you come back to it.
+        let mut p = Pomodoro::new(PomodoroSettings::default());
+        p.timer.start(0);
+        p.advance(145 * MIN);
+        assert_eq!(p.timer.remaining_ms(145 * MIN), Some(5 * MIN));
     }
 
     #[test]
