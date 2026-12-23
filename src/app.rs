@@ -17,6 +17,8 @@ pub struct App {
     store: Store,
     /// Saved data couldn't be read; don't overwrite it.
     read_only: bool,
+    /// False if the record of what was running couldn't be read.
+    running_ours: bool,
     pump: Pump,
     pump_ms: Option<u64>,
     foreground: bool,
@@ -53,8 +55,11 @@ fn load(store: &Store) -> (Saved, Option<&'static str>) {
             Err(e) => (Saved::default(), Some(e.message())),
         },
         Ok(None) => {
-            let get = |k: &str| store.read_bytes(k).ok().flatten();
-            let (p, a, c) = (get(LEGACY_POMODORO), get(LEGACY_ALERTS), get(LEGACY_COUNTDOWNS));
+            let get = |k: &str| store.read_bytes(k);
+            let (Ok(p), Ok(a), Ok(c)) = (get(LEGACY_POMODORO), get(LEGACY_ALERTS), get(LEGACY_COUNTDOWNS)) else {
+                // Moving only some of them would delete the rest.
+                return (Saved::default(), Some("Saved settings unreadable; changes won't be saved"));
+            };
             let migrate = p.is_some() || a.is_some() || c.is_some();
             if !migrate {
                 return (Saved::first_run(), None);
@@ -78,14 +83,15 @@ fn load(store: &Store) -> (Saved, Option<&'static str>) {
 const UNREADABLE: &str = "running-unreadable";
 
 /// What was on the go. Damaged data is put aside, so that the app can carry on saving.
-fn load_running(store: &Store) -> Option<Running> {
-    let bytes = store.read_bytes(running::KEY).ok().flatten()?;
+/// `Err` if it couldn't be read at all, and so must not be written over.
+fn load_running(store: &Store) -> std::io::Result<Option<Running>> {
+    let Some(bytes) = store.read_bytes(running::KEY)? else { return Ok(None) };
     let r = Running::decode(&bytes);
     if r.is_none() {
         log::warn!("timers: couldn't read what was running");
-        store.write_bytes(UNREADABLE, &bytes).ok();
+        store.write_bytes(UNREADABLE, &bytes)?;
     }
-    r
+    Ok(r)
 }
 
 impl App {
@@ -100,6 +106,7 @@ impl App {
             timers,
             store,
             read_only: problem.is_some(),
+            running_ours: true,
             pump,
             pump_ms: None,
             // Apps start with the device, long before anybody opens them.
@@ -110,15 +117,26 @@ impl App {
             alerts: spawn_alert_thread(),
         };
         let now = app.now();
-        if let Some(r) = load_running(&app.store) {
-            app.timers.restore(r, now);
-        }
+        app.restore_running(now);
         // Whatever is on the go rings on time even if nobody opens the app.
         app.update_pump();
         app
     }
 
     pub fn screen(&self) -> &Screen { &self.screen }
+
+    fn restore_running(&mut self, now: u64) {
+        let read = load_running(&self.store);
+        self.running_ours = read.is_ok();
+        match read {
+            Ok(Some(r)) => self.timers.restore(r, now),
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("timers: couldn't read what was running: {:?}", e.kind());
+                self.timers.set_status("Couldn't read what was running. It was left alone.");
+            }
+        }
+    }
 
     /// Monotonic ms that keeps counting across suspend.
     fn now(&mut self) -> u64 {
@@ -130,7 +148,7 @@ impl App {
     }
 
     fn save_running(&mut self, now: u64, hurry: bool) {
-        if let Some(r) = self.timers.take_unsaved(now, hurry) {
+        if let Some(r) = self.timers.take_unsaved(now, hurry).filter(|_| self.running_ours) {
             if let Err(e) = self.store.write_bytes(running::KEY, &r.encode()) {
                 log::warn!("timers: couldn't save what is running: {:?}", e.kind());
                 self.timers.save_later(now + 60_000);
@@ -209,10 +227,8 @@ impl App {
         self.read_only = problem.is_some();
         self.timers.reload(saved);
         if !self.timers.busy() {
-            if let Some(r) = load_running(&self.store) {
-                let now = self.now();
-                self.timers.restore(r, now);
-            }
+            let now = self.now();
+            self.restore_running(now);
         }
         if let Some(p) = problem {
             self.timers.set_status(p);
