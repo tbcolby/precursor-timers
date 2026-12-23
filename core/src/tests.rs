@@ -122,6 +122,20 @@ fn settings_return_to_previous_screen_and_timer_keeps_running() {
 }
 
 #[test]
+fn enter_steps_a_number_in_settings() {
+    let mut t = app();
+    t.on_key(Key::Char('s'), 0);
+    t.on_key(Key::Down, 0);
+    t.on_key(Key::Down, 0); // Work
+    t.on_key(Key::Enter, 0);
+    assert_eq!(t.pomodoro.settings().work_min, 26);
+    typ(&mut t, "180");
+    t.on_key(Key::Enter, 0);
+    t.on_key(Key::Enter, 0);
+    assert_eq!(t.pomodoro.settings().work_min, 1, "after the largest it starts over");
+}
+
+#[test]
 fn settings_validate_typed_numbers() {
     // Audit: 0 was accepted and a parse failure silently became the default.
     let mut t = app();

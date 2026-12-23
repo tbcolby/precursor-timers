@@ -607,6 +607,12 @@ impl Timers {
                 self.input.clear();
                 self.set_number(v);
             }
+            // With nothing typed, Enter steps up and starts over after the largest.
+            Key::Enter if numeric => {
+                let range = if self.settings_sel == 5 { CYCLES } else { MINUTES };
+                let v = self.number() + 1;
+                self.set_number(if range.contains(&v) { v } else { *range.start() });
+            }
             Key::Left | Key::Right if numeric => {
                 self.input.clear();
                 let cur = self.number();
