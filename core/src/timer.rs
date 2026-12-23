@@ -23,6 +23,11 @@ impl TimerCore {
 
     pub fn new_countdown(duration_ms: u64) -> Self { Self { target_ms: Some(duration_ms), ..Self::new_stopwatch() } }
 
+    /// A timer that had counted `elapsed_ms` by `now_ms`.
+    pub fn restore(state: TimerState, elapsed_ms: u64, target_ms: Option<u64>, now_ms: u64) -> Self {
+        Self { state, accumulated_ms: elapsed_ms, segment_start_ms: now_ms, target_ms }
+    }
+
     pub fn state(&self) -> TimerState { self.state }
 
     pub fn is_running(&self) -> bool { self.state == TimerState::Running }
@@ -63,6 +68,9 @@ impl TimerCore {
         self.segment_start_ms = 0;
         self.state = TimerState::Stopped;
     }
+
+    /// Move the end of a countdown by `ms`, up to `max` in all.
+    pub fn extend(&mut self, ms: u64, max: u64) { self.target_ms = self.target_ms.map(|t| (t + ms).min(max.max(t))); }
 
     pub fn elapsed_ms(&self, now_ms: u64) -> u64 {
         match self.state {
@@ -122,6 +130,20 @@ impl Stopwatch {
         self.laps.push(total - self.last_lap_total);
         self.last_lap_total = total;
         true
+    }
+
+    pub fn restore(&mut self, timer: TimerCore, laps: Vec<u64>) {
+        let last_lap_total = laps.iter().fold(0u64, |a, b| a.saturating_add(*b));
+        *self = Self { timer, laps, last_lap_total };
+    }
+
+    /// The quickest and the slowest lap, once there are enough to compare.
+    pub fn best_and_worst(&self) -> Option<(usize, usize)> {
+        if self.laps.len() < 3 {
+            return None;
+        }
+        let at = |v: Option<(usize, &u64)>| v.map_or(0, |(i, _)| i);
+        Some((at(self.laps.iter().enumerate().min_by_key(|l| l.1)), at(self.laps.iter().enumerate().max_by_key(|l| l.1))))
     }
 
     /// Reset when not running.

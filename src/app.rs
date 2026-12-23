@@ -7,6 +7,7 @@ use precursor_appkit::pump::Pump;
 use precursor_appkit::screen::Screen;
 use precursor_appkit::store::Store;
 use timer_core::clock::SuspendSafeClock;
+use timer_core::running::{self, Running};
 use timer_core::saved::{Saved, KEY, LEGACY_ALERTS, LEGACY_COUNTDOWNS, LEGACY_POMODORO};
 use timer_core::{Alert, Timers};
 
@@ -73,6 +74,20 @@ fn load(store: &Store) -> (Saved, Option<&'static str>) {
     }
 }
 
+/// Where a record that can't be read is kept, in case someone wants to rescue it.
+const UNREADABLE: &str = "running-unreadable";
+
+/// What was on the go. Damaged data is put aside, so that the app can carry on saving.
+fn load_running(store: &Store) -> Option<Running> {
+    let bytes = store.read_bytes(running::KEY).ok().flatten()?;
+    let r = Running::decode(&bytes);
+    if r.is_none() {
+        log::warn!("timers: couldn't read what was running");
+        store.write_bytes(UNREADABLE, &bytes).ok();
+    }
+    r
+}
+
 impl App {
     pub fn new(screen: Screen, store: Store, pump: Pump) -> Self {
         let (saved, problem) = load(&store);
@@ -87,13 +102,19 @@ impl App {
             read_only: problem.is_some(),
             pump,
             pump_ms: None,
-            foreground: true,
+            // Apps start with the device, long before anybody opens them.
+            foreground: false,
             tt: ticktimer_server::Ticktimer::new().expect("timers: no ticktimer"),
             wall: llio::LocalTime::new(),
             clock: SuspendSafeClock::default(),
             alerts: spawn_alert_thread(),
         };
-        app.draw();
+        let now = app.now();
+        if let Some(r) = load_running(&app.store) {
+            app.timers.restore(r, now);
+        }
+        // Whatever is on the go rings on time even if nobody opens the app.
+        app.update_pump();
         app
     }
 
@@ -103,7 +124,18 @@ impl App {
     fn now(&mut self) -> u64 {
         let tick = self.tt.elapsed_ms();
         let wall = self.wall.get_local_time_ms();
-        self.clock.now(tick, wall)
+        let now = self.clock.now(tick, wall);
+        self.timers.set_wall(wall, now);
+        now
+    }
+
+    fn save_running(&mut self, now: u64, hurry: bool) {
+        if let Some(r) = self.timers.take_unsaved(now, hurry) {
+            if let Err(e) = self.store.write_bytes(running::KEY, &r.encode()) {
+                log::warn!("timers: couldn't save what is running: {:?}", e.kind());
+                self.timers.save_later(now + 60_000);
+            }
+        }
     }
 
     /// Run, retime or stop the pump to match what the timers need.
@@ -148,10 +180,13 @@ impl App {
 
     pub fn tick(&mut self) {
         let now = self.now();
-        for alert in self.timers.tick(now) {
+        for mut alert in self.timers.tick(now) {
             log::info!("timers: alert");
+            // On our own screen the app says it itself, bigger.
+            alert.notify &= !(self.foreground && self.timers.ringing());
             self.alerts.send(alert).ok();
         }
+        self.save_running(now, false);
         self.update_pump();
         self.draw();
     }
@@ -161,6 +196,9 @@ impl App {
         if fg {
             self.screen.refresh_size();
             self.draw();
+        } else {
+            let now = self.now();
+            self.save_running(now, true);
         }
         // Background keeps the pump only while an alert is armed.
         self.update_pump();
@@ -170,6 +208,12 @@ impl App {
         let (saved, problem) = load(&self.store);
         self.read_only = problem.is_some();
         self.timers.reload(saved);
+        if !self.timers.busy() {
+            if let Some(r) = load_running(&self.store) {
+                let now = self.now();
+                self.timers.restore(r, now);
+            }
+        }
         if let Some(p) = problem {
             self.timers.set_status(p);
         }

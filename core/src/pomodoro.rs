@@ -8,6 +8,8 @@ use crate::timer::TimerCore;
 pub const MINUTES: core::ops::RangeInclusive<u32> = 1..=180;
 /// A tick this late is an ordinary tick, not a device waking up.
 const LATE_TICK_MS: u64 = 5_000;
+/// Nobody was there when it rang: the next phase waits to be started.
+const LONG_GONE_MS: u64 = 600_000;
 /// Allowed work sessions before a long break.
 pub const CYCLES: core::ops::RangeInclusive<u32> = 1..=12;
 
@@ -93,7 +95,8 @@ impl Pomodoro {
 
     /// The phase ended: move to the next one. It starts when the last one ran
     /// out, not when the tick noticed, so a day of sessions doesn't drift. If
-    /// that was long ago (the device slept), it starts `now`.
+    /// that was a while ago (the device slept), it starts `now`; if it was
+    /// over ten minutes ago, it waits for a key.
     /// Returns the alert text.
     pub fn advance(&mut self, now: u64) -> String {
         let late = self.timer.overrun_ms(now);
@@ -116,8 +119,32 @@ impl Pomodoro {
         };
         self.phase = next;
         self.timer = TimerCore::new_countdown(self.phase_ms(next));
+        let min = self.phase_ms(next) / 60_000;
+        if late > LONG_GONE_MS {
+            return format!("{msg} ({min} min) when you are ready.");
+        }
         self.timer.start(start);
-        format!("{msg} ({} min).", self.phase_ms(next) / 60_000)
+        format!("{msg} ({min} min).")
+    }
+
+    /// Carry on from what was saved.
+    pub fn restore(&mut self, phase: Phase, cycle: u32, timer: TimerCore) {
+        self.phase = phase;
+        // After the last session comes the long break, and only then a new set.
+        self.cycle = if phase == Phase::LongBreak { self.settings.cycles } else { cycle.min(self.settings.cycles - 1) };
+        self.timer = timer;
+        if self.timer.state() == crate::timer::TimerState::Stopped || self.timer.target_ms().is_none() {
+            self.reset();
+        }
+    }
+
+    /// Straight to the next phase without counting this one.
+    pub fn skip(&mut self) {
+        if self.phase == Phase::LongBreak {
+            self.cycle = 0;
+        }
+        self.phase = if self.phase == Phase::Work { Phase::ShortBreak } else { Phase::Work };
+        self.reset();
     }
 
     /// Back to the start of the current phase, stopped.

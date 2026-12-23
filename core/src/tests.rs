@@ -84,11 +84,13 @@ fn pump_stops_when_nothing_to_do() {
     open(&mut t, 1);
     t.on_key(Key::Enter, 0);
     assert_eq!(t.pump_interval(true), Some(250), "stopwatch on screen: tenths at 4 Hz");
+    assert!(t.take_unsaved(0, true).is_some());
     assert_eq!(t.pump_interval(false), None, "stopwatch alone has no alert");
     t.on_key(F4, 0);
     assert_eq!(t.pump_interval(true), Some(1000), "home shows the running stopwatch");
     open(&mut t, 1);
     t.on_key(Key::Enter, 1_000);
+    t.take_unsaved(1_000, true);
     assert_eq!(t.pump_interval(true), None);
 }
 
@@ -189,6 +191,7 @@ fn countdown_pause_resume_across_ticks() {
     add_countdown(&mut t, "Run", "10:00");
     t.on_key(Key::Enter, 0);
     t.on_key(Key::Enter, 4 * MIN); // pause with 6 left
+    assert!(t.take_unsaved(4 * MIN, true).is_some());
     assert_eq!(t.pump_interval(false), None, "paused countdown arms nothing");
     assert!(t.tick(60 * MIN).is_empty());
     t.on_key(Key::F(2), 60 * MIN); // resume
@@ -239,7 +242,7 @@ fn long_unicode_name_is_char_truncated() {
 }
 
 #[test]
-fn delete_asks_and_replace_asks() {
+fn two_run_at_once_and_delete_asks() {
     let mut t = app();
     open(&mut t, 2);
     add_countdown(&mut t, "A", "60");
@@ -249,9 +252,9 @@ fn delete_asks_and_replace_asks() {
     t.on_key(Key::Enter, 0); // start A
     t.on_key(Key::Backspace, 0);
     t.on_key(Key::Down, 0);
-    t.on_key(Key::Enter, 0); // B while A runs
-    assert!(t.confirm_text().unwrap().contains("Stop \"A\""));
-    t.on_key(Key::Char('n'), 0);
+    t.on_key(Key::Char(' '), 0); // B while A runs
+    assert_eq!(t.countdown_rows(0).iter().map(|r| r.state).collect::<Vec<_>>(), ["running", "running"]);
+    t.on_key(Key::Char('x'), 0);
     assert_eq!(t.countdowns.active_name(), Some("A"));
     t.on_key(Key::Char('d'), 0);
     assert!(t.confirm_text().unwrap().contains("Delete \"B\""));
@@ -279,6 +282,8 @@ fn stopwatch_laps_and_reset_feedback() {
     assert_eq!(t.status(), "Pause before resetting");
     t.on_key(Key::Enter, 7_000);
     t.on_key(Key::Char('r'), 8_000);
+    assert!(t.confirm_text().unwrap().contains("2 laps"));
+    t.on_key(Key::Enter, 8_000);
     assert!(t.stopwatch.laps().is_empty());
 }
 
@@ -346,15 +351,19 @@ fn typed_minutes_start_a_quick_countdown() {
     assert!(t.quick_line().starts_with("12_"));
     t.on_key(Key::Enter, 0);
     assert_eq!(t.home_cards(0)[2].time, "12:00");
-    assert_eq!(t.countdowns.active_index(), None, "not one of the saved ones");
+    assert_eq!(t.countdowns.live()[0].preset, None, "not one of the saved ones");
     assert!(!t.take_dirty(), "and not saved");
-    // A second one asks first, and can be refused.
+    // A second one runs next to it.
     typ(&mut t, "3");
     t.on_key(Key::Enter, MIN);
-    assert!(t.confirm_text().unwrap().contains("12 min"));
-    t.on_key(Key::Char('n'), MIN);
+    let c = &t.home_cards(MIN)[2];
+    assert_eq!((c.time.as_str(), c.detail.as_str()), ("03:00", "3 min, and 1 more"));
+    t.on_key(Key::Left, MIN);
     assert_eq!(t.home_cards(MIN)[2].time, "11:00");
+    assert_eq!(t.tick(4 * MIN)[0].message, "3 min: time's up.");
+    t.on_key(Key::Enter, 4 * MIN);
     assert_eq!(t.tick(12 * MIN)[0].message, "12 min: time's up.");
+    t.on_key(Key::Enter, 12 * MIN);
     typ(&mut t, "0");
     t.on_key(Key::Enter, 0);
     assert!(t.countdowns.active().is_none() && t.status().contains("1 to 1440"));
@@ -422,4 +431,135 @@ fn menu_actions_route_to_keys() {
     t.on_key(Key::Down, 1_000);
     t.on_key(Key::Enter, 1_000); // Lap
     assert_eq!(t.stopwatch.laps(), [1_000]);
+}
+
+/// Off and on again: what the shell does with the saved bytes.
+fn restart(t: &mut Timers, now: u64, wall: Option<u64>, wall_after: Option<u64>) -> Timers {
+    t.set_wall(wall, now);
+    t.save_later(now);
+    let bytes = t.take_unsaved(now, true).unwrap().encode();
+    let mut n = Timers::new(Saved::decode(&t.saved().encode()).unwrap());
+    n.set_wall(wall_after, 10);
+    n.restore(crate::running::Running::decode(&bytes).unwrap(), 10);
+    n
+}
+
+const WALL: u64 = 1_798_000_000_000;
+
+#[test]
+fn a_restart_keeps_the_time_and_rings_for_what_ended_meanwhile() {
+    let mut t = Timers::new(Saved::first_run());
+    t.on_key(Key::Char(' '), 0); // Pomodoro
+    typ(&mut t, "10");
+    t.on_key(Key::Enter, 0);
+    let mut n = restart(&mut t, 5 * MIN, Some(WALL), Some(WALL + 8 * MIN));
+    assert_eq!(n.home_cards(10)[0].time, "12:00");
+    assert_eq!(n.pump_interval(false), Some(1000), "rings even if nobody opens the app");
+    let a = n.tick(10);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].message, "10 min: time's up. It ended 3 minutes ago.");
+    assert_eq!((n.ringing(), n.rung_ago(10).as_str()), (true, "3 minutes ago"));
+    n.on_key(Key::Enter, 20);
+    assert!(!n.ringing());
+    assert!(n.pomodoro.timer.is_running());
+}
+
+#[test]
+fn the_clock_may_come_up_a_moment_after_the_app() {
+    let mut t = app();
+    t.on_key(Key::Char(' '), 0);
+    let mut n = restart(&mut t, 5 * MIN, Some(WALL), None);
+    assert_eq!(n.home_cards(10)[0].state, "paused");
+    n.save_later(10);
+    assert_eq!(n.take_unsaved(9_000, true), None, "never write the guess over the truth");
+    n.set_wall(Some(WALL + MIN), 2_000);
+    assert_eq!((n.home_cards(2_000)[0].time.as_str(), n.home_cards(2_000)[0].state), ("19:00", "running"));
+    // Without a clock at all it says so, and a key carries on.
+    let mut n = restart(&mut t, 5 * MIN, None, None);
+    assert!(n.status().contains("Paused while the device was off"));
+    n.on_key(Key::Char(' '), 1_000);
+    assert_eq!((n.home_cards(1_000)[0].time.as_str(), n.home_cards(1_000)[0].state), ("20:00", "running"));
+    // A clock that never comes: give up waiting, keep the time.
+    let mut n = restart(&mut t, 5 * MIN, Some(WALL), None);
+    n.set_wall(None, 30_000);
+    assert!(n.status().contains("Paused"));
+    assert!(n.take_unsaved(30_001, true).is_some());
+}
+
+#[test]
+fn saving_waits_a_moment_after_a_key() {
+    let mut t = app();
+    t.on_key(Key::Char(' '), 1_000);
+    assert_eq!(t.take_unsaved(1_100, false), None);
+    assert!(t.take_unsaved(2_600, false).is_some());
+    assert_eq!(t.take_unsaved(9_000, false), None, "once");
+    assert!(t.take_unsaved(9_000, true).is_some(), "no clock: note the time on leaving");
+    assert!(t.take_unsaved(310_000, false).is_some(), "and every five minutes");
+    t.set_wall(Some(WALL), 310_000);
+    assert_eq!(t.take_unsaved(900_000, true), None);
+    t.on_key(Key::Char(' '), 910_000); // paused: nothing armed, but the pump runs until it is saved
+    assert_eq!(t.pump_interval(false), Some(1000));
+    assert!(t.take_unsaved(910_000, true).is_some());
+    assert_eq!(t.pump_interval(false), None);
+}
+
+#[test]
+fn a_finished_timer_waits_for_somebody() {
+    let mut t = Timers::new(Saved::first_run());
+    typ(&mut t, "1");
+    t.on_key(Key::Enter, 0);
+    assert_eq!(t.tick(MIN).len(), 1);
+    assert_eq!(t.rung()[0].title, "1 min");
+    assert!(t.tick(MIN + 1000).is_empty());
+    let again = t.tick(MIN + 6000);
+    assert!(again[0].vibrate && !again[0].notify, "shakes again, says it once");
+    t.on_key(Key::Char('x'), MIN + 7000);
+    assert!(t.ringing(), "a stray key doesn't hide it");
+    t.on_key(Key::Char('2'), MIN + 7000);
+    assert!(!t.ringing());
+    assert_eq!(t.home_cards(MIN + 7000)[2].time, "02:00");
+    // Not over something being typed.
+    t.on_key(Key::Down, 2 * MIN);
+    t.on_key(Key::Char('s'), 2 * MIN);
+    assert_eq!(t.tick(4 * MIN).len(), 1);
+    assert!(!t.ringing());
+    t.on_key(F4, 4 * MIN);
+    assert!(t.ringing());
+}
+
+#[test]
+fn finished_work_counts_for_the_day() {
+    let mut t = app();
+    t.set_wall(Some(WALL), 0);
+    assert_eq!((t.today(), t.weekday()), (0, Some(2)));
+    t.on_key(Key::Char(' '), 0);
+    t.set_wall(Some(WALL + 25 * MIN), 25 * MIN);
+    t.tick(25 * MIN);
+    assert_eq!((t.today(), t.last_days(3)), (1, Some(vec![0, 0, 1])));
+    t.on_key(Key::Enter, 25 * MIN);
+    open(&mut t, 0);
+    t.on_key(Key::Char('n'), 25 * MIN); // skip the break
+    assert_eq!(t.pomodoro.phase(), crate::pomodoro::Phase::Work);
+    t.on_key(Key::Char('n'), 25 * MIN);
+    assert_eq!(t.today(), 1, "skipped work isn't counted");
+    assert!(t.praise().starts_with("1 today"));
+}
+
+#[test]
+fn a_saved_countdown_can_be_changed() {
+    let mut t = Timers::new(Saved::first_run());
+    open(&mut t, 2);
+    t.on_key(Key::Down, 0);
+    t.on_key(Key::Char('e'), 0);
+    assert_eq!(t.input(), "Tea");
+    typ(&mut t, "pot");
+    t.on_key(Key::Enter, 0);
+    assert_eq!(t.input(), "04:00");
+    typ(&mut t, "5:00");
+    t.on_key(Key::Enter, 0);
+    let e = &t.countdowns.entries()[1];
+    assert_eq!((e.name.as_str(), e.duration_ms, t.countdowns.entries().len()), ("Teapot", 300_000, 4));
+    t.on_key(Key::Enter, 0);
+    t.on_key(Key::Up, 0);
+    assert_eq!(t.countdown_rows(0)[1].time, "06:00");
 }

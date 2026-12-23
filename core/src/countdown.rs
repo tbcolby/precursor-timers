@@ -1,4 +1,4 @@
-//! Named countdown presets, one of which can be running.
+//! Named countdown presets, and the countdowns on the go.
 
 use serde::{Deserialize, Serialize};
 
@@ -46,22 +46,27 @@ pub fn clean_name(s: &str) -> Result<String, &'static str> {
     }
 }
 
+/// Countdowns that can be on the go at once.
+pub const MAX_LIVE: usize = 8;
+
 #[derive(Clone, Debug, Default)]
 pub struct Countdowns {
     entries: Vec<CountdownEntry>,
-    active: Option<Active>,
+    live: Vec<Active>,
+    /// The one last started or opened: the home screen and the big view show it.
+    cur: usize,
 }
 
-/// The countdown in hand: a preset, or a quick one that isn't in the list.
+/// A countdown on the go: a preset, or a quick one that isn't in the list.
 #[derive(Clone, Debug)]
-struct Active {
-    preset: Option<usize>,
-    name: String,
-    timer: TimerCore,
+pub struct Active {
+    pub preset: Option<usize>,
+    pub name: String,
+    pub timer: TimerCore,
 }
 
 impl Countdowns {
-    pub fn new(entries: Vec<CountdownEntry>) -> Self { Self { entries, active: None } }
+    pub fn new(entries: Vec<CountdownEntry>) -> Self { Self { entries, ..Self::default() } }
 
     pub fn entries(&self) -> &[CountdownEntry] { &self.entries }
 
@@ -75,26 +80,38 @@ impl Countdowns {
         Ok(self.entries.len() - 1)
     }
 
-    /// Delete entry `i`, stopping it if it is the active one.
+    /// Change preset `i`. One that is running keeps its time until it is started again.
+    pub fn change(&mut self, i: usize, entry: CountdownEntry) {
+        for a in self.live.iter_mut().filter(|a| a.preset == Some(i)) {
+            a.name.clone_from(&entry.name);
+        }
+        if let Some(e) = self.entries.get_mut(i) {
+            *e = entry;
+        }
+    }
+
+    /// Delete preset `i`, stopping it if it is on the go.
     pub fn delete(&mut self, i: usize) {
         if i >= self.entries.len() {
             return;
         }
         self.entries.remove(i);
-        self.active = match self.active.take() {
-            Some(Active { preset: Some(a), .. }) if a == i => None,
-            Some(Active { preset: Some(a), name, timer }) if a > i => Some(Active { preset: Some(a - 1), name, timer }),
-            other => other,
-        };
+        if let Some(at) = self.live_of(i) {
+            self.remove(at);
+        }
+        for a in &mut self.live {
+            a.preset = a.preset.map(|p| if p > i { p - 1 } else { p });
+        }
     }
 
-    /// Make entry `i` active and start it.
-    pub fn start(&mut self, i: usize, now: u64) {
-        if let Some(e) = self.entries.get(i) {
-            let mut t = TimerCore::new_countdown(e.duration_ms);
-            t.start(now);
-            self.active = Some(Active { preset: Some(i), name: e.name.clone(), timer: t });
+    /// Start preset `i`, or show it if it is on the go already.
+    pub fn start(&mut self, i: usize, now: u64) -> Result<(), &'static str> {
+        if let Some(at) = self.live_of(i) {
+            self.cur = at;
+            return Ok(());
         }
+        let Some(e) = self.entries.get(i).cloned() else { return Ok(()) };
+        self.launch(Some(i), e.name, e.duration_ms, now)
     }
 
     /// Start a countdown of `minutes` without making a preset of it.
@@ -103,24 +120,77 @@ impl Countdowns {
         if ms == 0 || ms > MAX_DURATION_MS {
             return Err("1 to 1440 minutes, please");
         }
+        self.launch(None, format!("{minutes} min"), ms, now)
+    }
+
+    /// Give one that has run out some more time.
+    pub fn again(&mut self, name: &str, minutes: u64, now: u64) -> Result<(), &'static str> {
+        self.launch(None, name.to_string(), minutes.clamp(1, 1440) * 60_000, now)
+    }
+
+    fn launch(&mut self, preset: Option<usize>, name: String, ms: u64, now: u64) -> Result<(), &'static str> {
+        if self.live.len() >= MAX_LIVE {
+            return Err("8 at once is the limit; stop one first");
+        }
         let mut timer = TimerCore::new_countdown(ms);
         timer.start(now);
-        self.active = Some(Active { preset: None, name: format!("{minutes} min"), timer });
+        self.live.push(Active { preset, name, timer });
+        self.cur = self.live.len() - 1;
         Ok(())
     }
 
-    /// The running preset's place in the list; `None` for a quick countdown.
-    pub fn active_index(&self) -> Option<usize> { self.active.as_ref().and_then(|a| a.preset) }
+    /// Everything on the go, oldest first.
+    pub fn live(&self) -> &[Active] { &self.live }
 
-    pub fn active(&self) -> Option<&TimerCore> { self.active.as_ref().map(|a| &a.timer) }
+    /// Where preset `i` is in [`live`](Self::live).
+    pub fn live_of(&self, i: usize) -> Option<usize> { self.live.iter().position(|a| a.preset == Some(i)) }
 
-    pub fn active_mut(&mut self) -> Option<&mut TimerCore> { self.active.as_mut().map(|a| &mut a.timer) }
+    pub fn show(&mut self, at: usize) { self.cur = at.min(self.live.len().saturating_sub(1)); }
 
-    pub fn active_name(&self) -> Option<&str> { self.active.as_ref().map(|a| a.name.as_str()) }
+    /// The next one on the go, for turning through them.
+    pub fn turn(&mut self, by: isize) {
+        if !self.live.is_empty() {
+            self.cur = (self.cur as isize + by).rem_euclid(self.live.len() as isize) as usize;
+        }
+    }
 
-    pub fn is_running(&self) -> bool { self.active().is_some_and(|t| t.is_running()) }
+    pub fn current(&self) -> usize { self.cur }
 
-    pub fn stop(&mut self) { self.active = None; }
+    pub fn active(&self) -> Option<&TimerCore> { self.live.get(self.cur).map(|a| &a.timer) }
+
+    pub fn active_mut(&mut self) -> Option<&mut TimerCore> { self.live.get_mut(self.cur).map(|a| &mut a.timer) }
+
+    pub fn active_name(&self) -> Option<&str> { self.live.get(self.cur).map(|a| a.name.as_str()) }
+
+    pub fn is_running(&self) -> bool { self.live.iter().any(|a| a.timer.is_running()) }
+
+    /// Stop and forget the one shown.
+    pub fn stop(&mut self) { self.remove(self.cur); }
+
+    fn remove(&mut self, at: usize) {
+        if at < self.live.len() {
+            self.live.remove(at);
+            if self.cur > at || self.cur >= self.live.len() {
+                self.cur = self.cur.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Take out the ones that have run out: name, and how long ago.
+    pub fn finished(&mut self, now: u64) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        while let Some(at) = self.live.iter().position(|a| a.timer.is_running() && a.timer.is_expired(now)) {
+            out.push((self.live[at].name.clone(), self.live[at].timer.overrun_ms(now)));
+            self.remove(at);
+        }
+        out
+    }
+
+    pub fn restore(&mut self, live: Vec<Active>, cur: usize) {
+        let n = self.entries.len();
+        self.live = live.into_iter().take(MAX_LIVE).map(|a| Active { preset: a.preset.filter(|p| *p < n), ..a }).collect();
+        self.show(cur);
+    }
 }
 
 #[cfg(test)]
@@ -160,13 +230,31 @@ mod tests {
             c.add(CountdownEntry { name: format!("t{i}"), duration_ms: 1_000 }).unwrap();
         }
         assert!(c.add(CountdownEntry { name: "x".into(), duration_ms: 1 }).is_err());
-        c.start(5, 0);
+        c.start(5, 0).unwrap();
         c.delete(2);
-        assert_eq!(c.active_index(), Some(4));
-        assert_eq!(c.active_name(), Some("t5"));
+        assert_eq!((c.live_of(4), c.active_name()), (Some(0), Some("t5")));
         c.delete(9);
-        assert_eq!(c.active_index(), Some(4));
+        assert_eq!(c.live_of(4), Some(0));
         c.delete(4);
-        assert_eq!(c.active_index(), None);
+        assert!(c.active().is_none());
+    }
+
+    #[test]
+    fn several_at_once() {
+        let mut c = Countdowns::new(Vec::new());
+        for m in [10, 3, 5] {
+            c.start_quick(m, 0).unwrap();
+        }
+        assert_eq!(c.active_name(), Some("5 min"));
+        c.turn(1);
+        assert_eq!(c.active_name(), Some("10 min"));
+        assert_eq!(c.finished(4 * 60_000), [("3 min".to_string(), 60_000)]);
+        assert_eq!(c.active_name(), Some("10 min"), "still the one that was shown");
+        assert_eq!(c.finished(60 * 60_000).len(), 2);
+        assert!(c.active().is_none() && !c.is_running());
+        for _ in 0..MAX_LIVE {
+            c.start_quick(1, 0).unwrap();
+        }
+        assert!(c.start_quick(1, 0).is_err());
     }
 }

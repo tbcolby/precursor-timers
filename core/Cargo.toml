@@ -1,6 +1,6 @@
 [package]
 name = "timer-core"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "Pure logic for Timers: suspend-safe clock, stopwatch, countdowns, Pomodoro, saved settings and the screen state machine. No Xous dependencies."
